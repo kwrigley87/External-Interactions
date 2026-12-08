@@ -8,36 +8,121 @@ const SCOPES = [
   'quality'
 ].join(' ');
 
-const AUTH_URL = `https://login.${REGION}/oauth/authorize?client_id=${CLIENT_ID}&response_type=token&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=${encodeURIComponent(SCOPES)}`;
+const OAUTH_URL = `https://login.${REGION}/oauth`;
+const PKCE_SESSION_KEY = 'external-interactions.pkce';
+let accessToken;
 
-document.addEventListener('DOMContentLoaded', () => {
-  const token = getTokenFromHash();
+document.addEventListener('DOMContentLoaded', async () => {
+  const loginBtn = document.getElementById('loginBtn');
+  const loginStatus = document.getElementById('loginStatus');
 
-  if (token) {
-    document.getElementById('loginBtn').style.display = 'none';
-    document.getElementById('app').style.display = 'block';
-    init();
-  } else {
-    const loginBtn = document.getElementById('loginBtn');
-    if (loginBtn) {
-      loginBtn.addEventListener('click', () => {
-        window.location.href = AUTH_URL;
-      });
+  loginBtn.addEventListener('click', async () => {
+    loginBtn.disabled = true;
+    loginStatus.textContent = 'Opening Genesys Cloud…';
+    try {
+      await startLogin();
+    } catch {
+      loginStatus.textContent = 'Could not start sign-in. Try again from the HTTPS app URL.';
+      loginBtn.disabled = false;
     }
+  });
+
+  const callback = new URL(window.location.href);
+  const params = new URLSearchParams(callback.search);
+  const hasCallback = params.has('code') || params.has('error');
+  if (hasCallback) {
+    for (const param of ['code', 'state', 'error', 'error_description', 'error_uri']) {
+      callback.searchParams.delete(param);
+    }
+  }
+  const hasLegacyToken = new URLSearchParams(callback.hash.slice(1)).has('access_token');
+  if (hasLegacyToken) callback.hash = '';
+  if (hasCallback || hasLegacyToken) window.history.replaceState(null, '', callback);
+  if (!hasCallback) return;
+
+  loginBtn.disabled = true;
+  loginStatus.textContent = 'Completing sign-in…';
+  try {
+    accessToken = await completeLogin(params);
+  } catch (error) {
+    loginStatus.textContent = error.message;
+    loginBtn.disabled = false;
+    return;
+  }
+
+  try {
+    await init();
+    document.getElementById('loginSection').hidden = true;
+    document.getElementById('app').style.display = 'block';
+  } catch (error) {
+    console.error('Could not load interaction options:', error);
+    document.getElementById('welcome').textContent = '';
+    loginStatus.textContent = 'Signed in, but the app could not load. Check your Genesys permissions and try again.';
+    loginBtn.disabled = false;
   }
 });
 
-function getTokenFromHash() {
-  const hash = window.location.hash.substring(1);
-  const params = new URLSearchParams(hash);
-  return params.get('access_token');
+function randomHex(byteLength) {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLength));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function startLogin() {
+  const verifier = randomHex(32);
+  const state = randomHex(32);
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  const challenge = btoa(String.fromCharCode(...new Uint8Array(hash)))
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+  sessionStorage.setItem(PKCE_SESSION_KEY, JSON.stringify({ state, verifier }));
+  const params = new URLSearchParams({
+    client_id: CLIENT_ID,
+    redirect_uri: REDIRECT_URI,
+    response_type: 'code',
+    scope: SCOPES,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: 'S256'
+  });
+  window.location.assign(`${OAUTH_URL}/authorize?${params}`);
+}
+
+async function completeLogin(params) {
+  const saved = sessionStorage.getItem(PKCE_SESSION_KEY);
+  sessionStorage.removeItem(PKCE_SESSION_KEY);
+  const pending = JSON.parse(saved);
+  if (!pending?.verifier || !pending.state || params.get('state') !== pending.state) {
+    throw new Error('Could not match the sign-in response. Start sign-in again in this tab.');
+  }
+  if (params.has('error') || !params.get('code')) {
+    throw new Error('Genesys sign-in was declined or cancelled. Try again.');
+  }
+
+  const response = await fetch(`${OAUTH_URL}/token`, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code: params.get('code'),
+      code_verifier: pending.verifier
+    })
+  });
+  if (!response.ok) {
+    throw new Error(`Genesys could not complete sign-in (HTTP ${response.status}). Try again.`);
+  }
+  const { access_token: token } = await response.json();
+  if (typeof token !== 'string' || !token) {
+    throw new Error('Genesys did not return an access token. Try again.');
+  }
+  return token;
 }
 
 async function api(path, method = 'GET', body = null) {
   const res = await fetch(`https://api.${REGION}${path}`, {
     method,
     headers: {
-      'Authorization': `Bearer ${getTokenFromHash()}`,
+      'Authorization': `Bearer ${accessToken}`,
       'Content-Type': 'application/json'
     },
     body: body ? JSON.stringify(body) : null
