@@ -1,4 +1,4 @@
-const CLIENT_ID = '8e243c51-4a4f-49e9-9f7e-2c8333f02a06';
+const CLIENT_ID = '525dc009-269e-4625-9a3a-9bf5d31a76f1';
 const REDIRECT_URI = 'https://kwrigley87.github.io/External-Interactions/';
 const REGION = 'usw2.pure.cloud';
 const SCOPES = [
